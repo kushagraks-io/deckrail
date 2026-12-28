@@ -1,10 +1,12 @@
+import contextlib
+import io
 import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
-from deckrail import claude, sidebar, terminals, tmux
+from deckrail import claude, cli, sidebar, terminals, tmux
 from deckrail.settings import Settings
 
 
@@ -35,6 +37,113 @@ class Version(unittest.TestCase):
     def test_parse(self):
         for text, want in (("tmux 3.4", (3, 4)), ("tmux 3.8a", (3, 8)), ("tmux next-3.7", (3, 7)), ("tmux master", None)):
             self.assertEqual(tmux.parse_version(text), want)
+
+
+class Doctor(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = temp.name
+        self.config_dir = os.path.join(self.home, "config", "deckrail")
+        self.state_dir = os.path.join(self.home, "state", "deckrail")
+        self.config = os.path.join(self.config_dir, "config.json")
+        self.log = os.path.join(self.state_dir, "sidebar.log")
+        self.bin = os.path.join(self.home, "bin")
+        os.mkdir(self.bin)
+        for name in ("tmux", "claude"):
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\nexit 99\n")
+            os.chmod(path, 0o755)
+        env = mock.patch.dict(os.environ, {
+            "HOME": self.home, "XDG_CONFIG_HOME": os.path.join(self.home, "config"),
+            "XDG_STATE_HOME": os.path.join(self.home, "state"), "PATH": self.bin,
+            "DECKRAIL_CLAUDE": os.path.join(self.bin, "claude"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def run_doctor(self, version="tmux 3.4", exit_code=0):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+             mock.patch.object(tmux, "run", return_value=mock.Mock(stdout=version, returncode=exit_code)) as run, \
+             mock.patch.object(cli, "Settings", side_effect=AssertionError("doctor must not construct Settings")), \
+             mock.patch.object(cli, "start", side_effect=AssertionError("doctor must not start sessions")), \
+             mock.patch.object(tmux, "ui", side_effect=AssertionError("doctor must not use tmux sessions")), \
+             mock.patch.object(tmux, "sessions", side_effect=AssertionError("doctor must not use tmux sessions")):
+            status = cli.main(["doctor"])
+        self.assertEqual(len(out.getvalue().splitlines()), 4)
+        for call in run.call_args_list:
+            self.assertEqual(call.args, ("tmux", "-V"))
+        return status, out.getvalue()
+
+    def test_missing_config_and_log_are_normal_and_not_created(self):
+        status, out = self.run_doctor()
+        self.assertEqual(status, 0)
+        self.assertIn("OK tmux:", out)
+        self.assertIn("OK Claude Code:", out)
+        self.assertIn("OK config.json:", out)
+        self.assertIn("defaults", out)
+        self.assertIn("OK sidebar.log:", out)
+        self.assertFalse(os.path.exists(self.config_dir))
+        self.assertFalse(os.path.exists(self.state_dir))
+
+    def test_all_problems_reported_without_changes(self):
+        os.unlink(os.path.join(self.bin, "tmux"))
+        os.unlink(os.path.join(self.bin, "claude"))
+        os.makedirs(self.config_dir)
+        os.makedirs(self.state_dir)
+        with open(self.config, "w") as f:
+            f.write("{")
+        with open(self.log, "w") as f:
+            f.write("synthetic crash detail")
+        status, out = self.run_doctor()
+        self.assertEqual(status, 1)
+        for label in ("tmux", "Claude Code", "config.json", "sidebar.log"):
+            self.assertIn("FAIL " + label + ":", out)
+        self.assertIn(self.log, out)
+        self.assertNotIn("synthetic crash detail", out)
+        self.assertEqual(os.listdir(self.config_dir), ["config.json"])
+        self.assertEqual(os.listdir(self.state_dir), ["sidebar.log"])
+        with open(self.config) as f:
+            self.assertEqual(f.read(), "{")
+        with open(self.log) as f:
+            self.assertEqual(f.read(), "synthetic crash detail")
+
+    def test_unusable_tmux_version(self):
+        for version, code in (("tmux 3.3", 0), ("unknown", 0), ("", 1)):
+            with self.subTest(version=version, code=code):
+                status, out = self.run_doctor(version, code)
+                self.assertEqual(status, 1)
+                self.assertIn("FAIL tmux:", out)
+                self.assertIn("OK Claude Code:", out)
+
+    def test_config_invalid_and_valid(self):
+        os.makedirs(self.config_dir)
+        os.makedirs(self.state_dir)
+        with open(self.log, "w"):
+            pass
+        for data, expected in ((b"[]", 1), (b'{"width": 2}', 1), (b"\xff", 1), (b'{"width": 30}', 0)):
+            with self.subTest(data=data):
+                with open(self.config, "wb") as f:
+                    f.write(data)
+                status, out = self.run_doctor()
+                self.assertEqual(status, expected)
+                self.assertIn(("OK" if not expected else "FAIL") + " config.json:", out)
+                self.assertIn("OK sidebar.log:", out)
+                with open(self.config, "rb") as f:
+                    self.assertEqual(f.read(), data)
+                self.assertFalse(os.path.exists(self.config + ".broken"))
+
+    def test_config_and_log_directories_are_reported_as_problems(self):
+        os.makedirs(self.config)
+        os.makedirs(self.log)
+        status, out = self.run_doctor()
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL config.json:", out)
+        self.assertIn("FAIL sidebar.log:", out)
+        self.assertTrue(os.path.isdir(self.config))
+        self.assertTrue(os.path.isdir(self.log))
 
 
 class Sessions(unittest.TestCase):

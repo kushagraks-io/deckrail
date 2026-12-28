@@ -1,14 +1,16 @@
 """The `deckrail` command."""
 import argparse
+import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import traceback
 
-from deckrail import __version__, claude, tmux
+from deckrail import __version__, claude, settings, tmux
 from deckrail.settings import Settings
 
 
@@ -71,6 +73,60 @@ def log_path():
     return os.path.join(base, "deckrail", "sidebar.log")
 
 
+def check_config():
+    path = settings.default_path()
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return False, "not a regular file: " + path
+        with open(path, encoding="utf-8") as f:
+            values = json.load(f)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            return False, "cannot read " + path
+        return True, "not found; defaults will be used"
+    except (OSError, ValueError):
+        return False, "cannot read valid JSON from " + path
+    if not isinstance(values, dict):
+        return False, "expected a JSON object in " + path
+    ignored = [key for key in settings.DEFAULTS if key in values and not settings.valid(key, values[key])]
+    if ignored:
+        return False, "invalid settings: " + ", ".join(ignored) + " (" + path + ")"
+    return True, "readable: " + path
+
+
+def check_sidebar_log():
+    path = log_path()
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            return False, "cannot inspect " + path
+        return True, "no crash log found"
+    except OSError:
+        return False, "cannot inspect " + path
+    if not stat.S_ISREG(info.st_mode):
+        return False, "not a regular file: " + path
+    if info.st_size:
+        return False, "sidebar has logged a crash; see " + path
+    return True, "no crashes recorded (empty log)"
+
+
+def doctor():
+    """Report each setup check without starting sessions or changing any files."""
+    bad = tmux.problem(require_version=True)
+    executable = shutil.which(claude.executable())
+    checks = [
+        ("tmux", (not bad, bad or "version %d.%d or newer" % tmux.MIN_VERSION)),
+        ("Claude Code", (bool(executable), executable or
+                         "not found; install it or set DECKRAIL_CLAUDE to its path")),
+        ("config.json", check_config()),
+        ("sidebar.log", check_sidebar_log()),
+    ]
+    for label, (ok, message) in checks:
+        print("%s %s: %s" % ("OK" if ok else "FAIL", label, message))
+    return int(any(not ok for _, (ok, _) in checks))
+
+
 def sidebar_pane():
     """Runs the sidebar, and restarts it if it crashes."""
     from deckrail import sidebar
@@ -112,10 +168,13 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="deckrail", description="Many Claude Code sessions in one terminal window.")
     p.add_argument("--version", action="version", version="deckrail " + __version__)
     sub = p.add_subparsers(dest="command", metavar="command")
+    sub.add_parser("doctor", help="check setup and report problems without changing anything")
     sub.add_parser("reload", help="restart the layout; sessions keep running")
     s = sub.add_parser("stop", help="end every session and quit")
     s.add_argument("-y", "--yes", action="store_true", help="don't ask")
     args = p.parse_args(argv)
+    if args.command == "doctor":
+        return doctor()
     bad = tmux.problem()
     if bad:
         print(bad, file=sys.stderr)

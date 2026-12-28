@@ -87,10 +87,13 @@ Settings are saved in `~/.config/deckrail/config.json`. You can add your own the
 ## Commands
 
 - `deckrail`: open, or come back to running sessions
+- `deckrail doctor`: check tmux, Claude Code, settings and the sidebar crash log without starting sessions or changing files
 - `deckrail reload`: restart the layout without touching sessions
 - `deckrail stop`: end every session and quit
 
 Set `DECKRAIL_CLAUDE` if `claude` isn't on your PATH. If the sidebar crashes it restarts itself and logs to `~/.local/state/deckrail/sidebar.log`.
+
+`doctor` reports all four checks even if one fails, and exits 1 when a problem is found (0 otherwise). A missing config is normal on first run; invalid JSON or ignored settings are reported without renaming or repairing the file. A non-empty sidebar crash log is reported with its path, not its potentially sensitive contents. Both paths honor `XDG_CONFIG_HOME` / `XDG_STATE_HOME` when set.
 
 ## How it works
 

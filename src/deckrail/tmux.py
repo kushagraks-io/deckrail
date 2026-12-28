@@ -50,14 +50,17 @@ def parse_version(text):
     return (int(m[1]), int(m[2])) if m else None
 
 
-def problem():
-    """Why tmux can't be used, or None if it can."""
+def problem(require_version=False):
+    """Why tmux can't be used, or None if it can. Doctor requires a known version."""
     need = "deckrail needs tmux %d.%d or newer" % MIN_VERSION
     if not shutil.which("tmux"):
         hint = "brew install tmux" if sys.platform == "darwin" else "install it with your package manager"
         return "%s (%s)." % (need, hint)
-    text = run("tmux", "-V").stdout.strip()
+    result = run("tmux", "-V")
+    text = result.stdout.strip()
     version = parse_version(text)
+    if require_version and (result.returncode or version is None):
+        return "%s, but could not determine the installed version." % need
     if version and version < MIN_VERSION:
         return "%s, but this is %s." % (need, text)
     return None
