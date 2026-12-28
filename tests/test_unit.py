@@ -2,6 +2,7 @@ import base64
 import contextlib
 import io
 import json
+import ntpath
 import os
 import subprocess
 import sys
@@ -35,6 +36,57 @@ class Text(unittest.TestCase):
 
     def test_fit_drops_control_characters(self):
         self.assertEqual(sidebar.fit("a\x1b[b\n", 4), "a[b ")
+
+
+class FolderCompletion(unittest.TestCase):
+    def test_directory_only_matches_and_common_prefix(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("project one", "project two", "solo"):
+                os.mkdir(os.path.join(root, name))
+            with open(os.path.join(root, "single-file"), "w"):
+                pass
+            base = root + os.sep
+            self.assertEqual(sidebar.complete_folder(base + "pro"), base + "project ")
+            self.assertEqual(sidebar.complete_folder(base + "project o"), base + "project one" + os.sep)
+            self.assertEqual(sidebar.complete_folder(base + "s"), base + "solo" + os.sep)
+            self.assertEqual(sidebar.complete_folder(base + "missing"), base + "missing")
+            self.assertEqual(sidebar.complete_folder(base + "missing" + os.sep), base + "missing" + os.sep)
+            with mock.patch.dict(os.environ, {"HOME": root, "USERPROFILE": root}):
+                self.assertEqual(sidebar.complete_folder("~/sol"), "~/solo/")
+                self.assertEqual(sidebar.complete_folder("~"), "~" + os.sep)
+
+    def test_windows_slashes_and_case(self):
+        entries = [mock.Mock(), mock.Mock()]
+        entries[0].name, entries[0].is_dir.return_value = "Projects", True
+        entries[1].name, entries[1].is_dir.return_value = "profile.txt", False
+        scan = mock.MagicMock()
+        scan.__enter__.return_value = entries
+        with mock.patch.object(sidebar.os, "path", ntpath), mock.patch.object(sidebar.os, "scandir", return_value=scan) as scandir:
+            self.assertEqual(sidebar.complete_folder(r"C:\work\PRO"), "C:\\work\\Projects\\")
+            scandir.assert_called_with(r"C:\work")
+            self.assertEqual(sidebar.complete_folder("C:/work/pro"), "C:/work/Projects/")
+            scandir.assert_called_with("C:/work")
+
+    def test_prompt_tab_only_when_completion_is_enabled(self):
+        screen = mock.Mock()
+        screen.getmaxyx.return_value = (20, 80)
+        # Windows translates the Tab console event into the same string as curses.
+        win_screen = wincurses.Screen()
+        record = wincurses.InputRecord(type=wincurses.KEY_EVENT)
+        record.event.key = wincurses.KeyEvent(down=True, key=0x09, char="\t")
+        tab = win_screen.translate(record)
+        self.assertEqual(tab, "\t")
+        deck = object.__new__(sidebar.Deck)
+        deck.scr, deck.draw, deck.put = screen, mock.Mock(), mock.Mock()
+        complete = mock.Mock(return_value="~/project/")
+        screen.get_wch.side_effect = [tab, "\n"]
+        self.assertEqual(deck.ask("Folder", "~/pro", complete), "~/project/")
+        complete.assert_called_once_with("~/pro")
+        screen.get_wch.side_effect = [tab, "\n"]
+        self.assertEqual(deck.ask("Name", "untouched"), "untouched")
+        screen.get_wch.side_effect = [tab, "\x1b"]
+        self.assertIsNone(deck.ask("Folder", "~/pro", complete))
+        screen.timeout.assert_called_with(250)
 
 
 class Version(unittest.TestCase):
@@ -417,6 +469,21 @@ class Rows(unittest.TestCase):
         with mock.patch.object(tmux, "sessions"), mock.patch.object(tmux, "ui"):
             self.deck.activate(self.deck.rows[0])
         self.assertEqual(self.deck.unread, set())
+
+    def test_f_opens_the_completed_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "solo")
+            os.mkdir(target)
+            screen = mock.Mock()
+            screen.getmaxyx.return_value = (20, 80)
+            screen.get_wch.side_effect = ["s", "o", "l", "\t", "\n"]
+            self.deck.scr = screen
+            with mock.patch.dict(os.environ, {"HOME": root, "USERPROFILE": root}), \
+                 mock.patch.object(self.deck, "draw"), mock.patch.object(self.deck, "put"), \
+                 mock.patch.object(self.deck, "new") as new:
+                self.deck.key("f")
+            new.assert_called_once()
+            self.assertEqual(os.path.normpath(new.call_args.args[0]), os.path.normpath(target))
 
     def test_d_opens_session_in_selected_sessions_folder(self):
         with tempfile.TemporaryDirectory() as root:

@@ -58,6 +58,32 @@ def fit(s, n):
     return s + "…" + " " * (n - 1 - width(s))
 
 
+def complete_folder(text):
+    """Extend the typed directory path, preserving its spelling and separator style."""
+    path = os.path
+    if text == "~":
+        return text + path.sep if path.isdir(path.expanduser(text)) else text
+    parent, prefix = path.split(text)
+    # Retain exactly what was typed before the final component (including ~ and slash choice).
+    head = text[:-len(prefix)] if prefix else text
+    separator = path.sep
+    if path.altsep and text.rfind(path.altsep) > text.rfind(path.sep):
+        separator = path.altsep
+    try:
+        with os.scandir(path.expanduser(parent or ".")) as entries:
+            matches = sorted(entry.name for entry in entries
+                             if path.normcase(entry.name).startswith(path.normcase(prefix))
+                             and entry.is_dir())
+    except (OSError, ValueError):
+        return text
+    if not matches:
+        return text
+    if len(matches) == 1:
+        return head + matches[0] + separator
+    shared = path.commonprefix([path.normcase(name) for name in matches])
+    return head + matches[0][:len(shared)] if len(shared) > len(prefix) else text
+
+
 def ordered(sections, saved):
     """Section names in display order: as the user arranged them, new ones in their usual place."""
     custom = [s for s in sections if s != STARRED and s not in BUILT_IN]
@@ -340,7 +366,7 @@ class Deck:
         elif not terminals.focus("/dev/" + r["tty"]):
             self.say("Can't focus that window")
 
-    def ask(self, prompt, text=""):
+    def ask(self, prompt, text="", complete=None):
         """One-line input at the bottom. Returns None when cancelled."""
         self.scr.timeout(-1)
         try:
@@ -363,6 +389,8 @@ class Deck:
                     return None
                 if c in ("\x7f", "\b", curses.KEY_BACKSPACE):
                     text = text[:-1]
+                elif c == "\t" and complete is not None:
+                    text = complete(text)
                 elif isinstance(c, str) and c.isprintable():
                     text += c
         finally:
@@ -423,7 +451,7 @@ class Deck:
         elif c == "n":
             self.new()
         elif c == "f":
-            path = self.ask("Start in which folder?", "~/")
+            path = self.ask("Start in which folder? Tab", "~/", complete_folder)
             if path:
                 path = os.path.expanduser(path)
                 self.new(path) if os.path.isdir(path) else self.say("No such folder")
