@@ -4,6 +4,7 @@ import io
 import json
 import ntpath
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -807,9 +808,81 @@ class Preferences(unittest.TestCase):
 
 class Focus(unittest.TestCase):
     def test_first_terminal_that_answers_wins(self):
-        with mock.patch.object(terminals, "TERMINALS", [lambda t: False, lambda t: t == "/dev/x"]):
+        with mock.patch.object(terminals, "TERMINALS", [lambda t: False, lambda t: t == "/dev/x"]), \
+             mock.patch.object(terminals, "external_sockets", return_value=[]):
             self.assertTrue(terminals.focus("/dev/x"))
             self.assertFalse(terminals.focus("/dev/y"))
+
+
+    @unittest.skipIf(tmux.WINDOWS, "Unix socket discovery only")
+    def test_external_sockets_ignore_own_servers_and_non_sockets(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = os.path.join(root, "tmux-%d" % os.getuid())
+            os.mkdir(directory)
+            outside = os.path.join(root, "custom")
+            for path in [os.path.join(directory, name) for name in
+                         ("default", "other", "test-ui", "test-s")] + [outside]:
+                with open(path, "w"):
+                    pass
+            with open(os.path.join(directory, "regular"), "w"):
+                pass
+            os.symlink(os.path.join(directory, "test-ui"), os.path.join(directory, "alias"))
+            os.symlink(os.path.join(directory, "other"), os.path.join(directory, "duplicate"))
+            def fake_stat(path):
+                mode = stat.S_IFREG if os.path.basename(path) == "regular" else stat.S_IFSOCK
+                return mock.Mock(st_mode=mode, st_uid=os.getuid())
+
+            with mock.patch.object(terminals.os, "stat", side_effect=fake_stat), \
+                 mock.patch.object(terminals, "SOCKET", "test"), \
+                 mock.patch.dict(os.environ, {"TMUX_TMPDIR": root, "TMUX": outside + ",42,0"}):
+                self.assertEqual(set(terminals.external_sockets()),
+                                 {os.path.realpath(p) for p in
+                                  (os.path.join(directory, "default"),
+                                   os.path.join(directory, "other"), outside)})
+
+    def test_focus_selects_pane_then_attached_client(self):
+        def result(*args):
+            self.assertEqual(args[:4], ("tmux", "-N", "-S", "/tmp/fixture"))
+            output = {
+                "list-panes": "/dev/other\t$1\t@2\t%3\n/dev/want\t$5\t@6\t%7\n",
+                "list-clients": "/dev/unavailable\n/dev/terminal\n",
+            }.get(args[4], "")
+            return subprocess.CompletedProcess(args, 0, output, "")
+
+        terminal = mock.Mock(side_effect=lambda tty: tty == "/dev/terminal")
+        with mock.patch.object(terminals, "external_sockets", return_value=["/tmp/fixture"]), \
+             mock.patch.object(terminals, "run", side_effect=result) as run, \
+             mock.patch.object(terminals, "TERMINALS", [terminal]):
+            self.assertTrue(terminals.focus("/dev/want"))
+        self.assertEqual([call.args[4:] for call in run.call_args_list], [
+            ("list-panes", "-a", "-F", "#{pane_tty}\t#{session_id}\t#{window_id}\t#{pane_id}"),
+            ("list-clients", "-t", "$5", "-F", "#{client_tty}"),
+            ("select-window", "-t", "$5:@6"),
+            ("select-pane", "-t", "%7"),
+        ])
+        self.assertEqual(terminal.call_args_list, [
+            mock.call("/dev/want"), mock.call("/dev/unavailable"), mock.call("/dev/terminal")])
+
+    def test_detached_or_unreachable_server_does_not_select_or_start(self):
+        for code in (0, 1):
+            with self.subTest(code=code):
+                def result(*args):
+                    self.assertEqual(args[:4], ("tmux", "-N", "-S", "/tmp/fixture"))
+                    if args[4] == "list-panes":
+                        return subprocess.CompletedProcess(args, code, "/dev/want\t$5\t@6\t%7\n", "")
+                    self.assertEqual(args[4], "list-clients")
+                    return subprocess.CompletedProcess(args, 0, "", "")
+
+                with mock.patch.object(terminals, "external_sockets", return_value=["/tmp/fixture"]), \
+                     mock.patch.object(terminals, "run", side_effect=result) as run, \
+                     mock.patch.object(terminals, "TERMINALS", [lambda tty: False]):
+                    self.assertFalse(terminals.focus("/dev/want"))
+                self.assertEqual(run.call_count, 1 if code else 2)
+
+    def test_direct_focus_does_not_discover_tmux_sockets(self):
+        with mock.patch.object(terminals, "TERMINALS", [lambda tty: True]), \
+             mock.patch.object(terminals, "external_sockets", side_effect=AssertionError):
+            self.assertTrue(terminals.focus("/dev/direct"))
 
 
 if __name__ == "__main__":
